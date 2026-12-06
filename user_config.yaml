@@ -17,6 +17,11 @@ armor:
   - [精英防弹背心, -1]
 
 # 高级设置
-TESSERACT_PATH: .\Tesseract-OCR\tesseract.exe
+TESSERACT_PATH: .\dist\Tesseract-OCR\tesseract.exe
+cloud_shell_mode: true
+cloud_shell_title: DeltaForce CloudShell
+cloud_keepalive_interval: 180
+stash_full_retry_interval: 1800
+notify_webhook_url: ""
 background_mode: false
 debug_mode: false

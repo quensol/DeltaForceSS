@@ -1,3 +1,4 @@
+import argparse
 import cv2
 import numpy as np
 import os
@@ -14,10 +15,10 @@ import win32gui, win32con
 import dxcam
 from datetime import datetime, timedelta
 from rapidfuzz import fuzz
-from datetime import datetime
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedSeq
 import ctypes
+from cloud_controller import CloudShellController
 
 class IncorrectPageError(Exception):
     def __init__(self, message="未检测到特勤处建造界面"):
@@ -37,12 +38,26 @@ with open('user_config.yaml', 'r', encoding='utf-8') as fin:
 
 OUTPUT_DIR = './log'
 TESSERACT_PATH = user_config['TESSERACT_PATH']
+if not os.path.isfile(TESSERACT_PATH) and os.path.isfile(r'.\dist\Tesseract-OCR\tesseract.exe'):
+    TESSERACT_PATH = r'.\dist\Tesseract-OCR\tesseract.exe'
 
 pytesseract.pytesseract.tesseract_cmd = TESSERACT_PATH
 _camera_instance = None
+_cloud_controller = None
+cloud_shell_mode = bool(user_config.get('cloud_shell_mode', False))
+cloud_shell_title = user_config.get('cloud_shell_title', 'DeltaForce CloudShell')
+cloud_keepalive_interval = int(user_config.get('cloud_keepalive_interval', 180))
 scale_factor = 1
 departments_coords = None
 debug_mode = user_config['debug_mode']
+
+
+def init_cloud_controller():
+    global _cloud_controller
+    if _cloud_controller is None:
+        _cloud_controller = CloudShellController(title_prefix=cloud_shell_title)
+    _cloud_controller.ensure_window()
+    return _cloud_controller
 
 wait_list = {
     # None -> skip this department
@@ -132,24 +147,57 @@ def write_user_config(department):
 
 valid_resolution = {(1920, 1080), (2560, 1440), (3840, 2160)}
 def set_screen_resolution():
+    global scale_factor
+    if cloud_shell_mode:
+        ctrl = init_cloud_controller()
+        width, height = ctrl.get_client_size()
+        ratio = width / height if height else 0
+        if width < 1280 or abs(ratio - (16 / 9)) > 0.02:
+            raise IncorrectResolution(f'非法云游戏窗口分辨率: {width}x{height}, 需要 16:9 且宽度 >= 1280 (推荐 1920x1080)')
+        print(f'当前云游戏窗口客户区分辨率: {width} x {height}')
+        scale_factor = width / 1920
+        return
+
     width, height = pyautogui.size()
     if (width, height) not in valid_resolution:
         raise IncorrectResolution(f'非法分辨率: {width}x{height}, 只支持 {valid_resolution}\n以游戏分辨率为准')
-    global scale_factor
     print(f'当前分辨率: {width} x {height}')
     scale_factor = width / 1920
 
-# Mouse
+# Mouse & Keyboard
+def move_position(position):
+    if cloud_shell_mode:
+        init_cloud_controller().move(position[0], position[1])
+        time.sleep(0.05)
+        return
+    pyautogui.moveTo(position[0], position[1], duration=0.3)
+
 def click_position(position):
+    if cloud_shell_mode:
+        init_cloud_controller().click(position[0], position[1])
+        return
     pyautogui.moveTo(position[0], position[1], duration=0.3)
     pyautogui.click()
 
 def scroll_down_x4(position):
+    if cloud_shell_mode:
+        ctrl = init_cloud_controller()
+        for _ in range(4):
+            ctrl.scroll(position[0], position[1], -120)
+            time.sleep(0.15)
+        time.sleep(1)
+        return
     pyautogui.moveTo(position[0], position[1], duration=0.3)
     for _ in range(4):
         pyautogui.scroll(-120)
         pyautogui.sleep(0.1)
     time.sleep(1)
+
+def send_key(key_name):
+    if cloud_shell_mode:
+        init_cloud_controller().send_key(key_name)
+        return
+    keyboard.send(key_name)
 
 def craft(coordination):
     build_position = departments_coords['build_position']
@@ -159,7 +207,7 @@ def craft(coordination):
     if has_all_materials:
         click_position(build_position)
         time.sleep(3)
-    keyboard.send('esc')
+    send_key('esc')
     time.sleep(1)
 
 
@@ -197,30 +245,38 @@ def screenshot(type='binary', hint='placeholder', region=None):
     """
     region (x, y, w, h)
     """
-    camera = get_camera()
-    frame = None
     max_retries = 3
     attempts = 0
+    original_img = None
 
-    while attempts < max_retries:
-        if region:
-            x, y, w, h = region
-            frame = camera.grab(region=(x, y, x+w, y+h))
-        else:
-            frame = camera.grab()
+    if cloud_shell_mode:
+        ctrl = init_cloud_controller()
+        while attempts < max_retries:
+            frame = ctrl.grab_frame(region=region)
+            if frame is not None and frame.size > 0 and frame.max() > 0:
+                original_img = frame
+                break
+            attempts += 1
+            time.sleep(0.2)
+    else:
+        camera = get_camera()
+        frame = None
+        while attempts < max_retries:
+            if region:
+                x, y, w, h = region
+                frame = camera.grab(region=(x, y, x+w, y+h))
+            else:
+                frame = camera.grab()
 
-        # 不是None且不全黑
-        if frame is not None:
-            break
-            
-        attempts += 1
-        
-            
+            # 不是None且不全黑
+            if frame is not None:
+                original_img = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+                break
 
-    if frame is None:
+            attempts += 1
+
+    if original_img is None:
         raise Exception(f'! Failed: screenshot after {max_retries} attempts !')
-
-    original_img = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
     gray = cv2.cvtColor(original_img, cv2.COLOR_BGR2GRAY)
     otsu_thresh, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
 
@@ -386,7 +442,7 @@ def buy_material():
         price = OCR_price(image)
         if price is not None:
             if i == trial - 1:
-                keyboard.send('esc')
+                send_key('esc')
                 time.sleep(1)
                 return -1
             # cleck price to buy
@@ -427,7 +483,7 @@ def initalize_preparation():
         print(f'! 物品购买失败, 达到了最大尝试次数, 可能是交易行缺货')
     elif price == 0:
         print(f'! 缺少无法购买的物品, 例如高级燃料， 钛合金')
-        keyboard.send('esc')
+        send_key('esc')
         time.sleep(1)
     buy_state = find_buy_state()
     return buy_state == -1
@@ -524,7 +580,7 @@ def dash_page():
         if state == -1:
             click_position(departments_coords['dash_page'][dep]['free'])
             time.sleep(3)
-            keyboard.send('space')
+            send_key('space')
             time.sleep(3)
             state = -2
         if state == -2 and wait_list[dep]:
@@ -564,7 +620,7 @@ def list_page_operation(department, category, target):
     y_offset = list_point[1]
     last_top_item = ''
     black_spot = departments_coords['list_black_spot']
-    pyautogui.moveTo(black_spot[0], black_spot[1], duration=0.3)
+    move_position(black_spot)
 
     for k in range(100):
         y1 = 2
@@ -584,7 +640,7 @@ def list_page_operation(department, category, target):
         if score >= factor and not specialcase:
             print(f'! {department}.{category}.{target} 未找到')
             print(f'具体信息: last: {last_top_item}, OCR 结果: {current_top_item}, 相似度: {score}')
-            keyboard.send('esc')
+            send_key('esc')
             # time.sleep(1)
             return
 
@@ -622,20 +678,42 @@ def print_restart_info(remain_time):
     print(output)
     
 
-def main():
+def sleep_with_keepalive(total_seconds):
+    if not cloud_shell_mode or cloud_keepalive_interval <= 0:
+        time.sleep(total_seconds)
+        return
+    remaining = total_seconds
+    while remaining > 0:
+        step = min(remaining, cloud_keepalive_interval)
+        time.sleep(step)
+        remaining -= step
+        if remaining > 0:
+            try:
+                spot = departments_coords['list_black_spot']
+                init_cloud_controller().move(spot[0], spot[1])
+            except Exception as e:
+                print(f'[保活提醒] 后台保活移动失败: {e}')
+
+
+def main(run_once=False):
     print('###### 程序初始化 ######')
     background_mode = user_config['background_mode']
-    hwnd = win32gui.FindWindow('UnrealWindow', '三角洲行动  ')
-    
+    if cloud_shell_mode:
+        ctrl = init_cloud_controller()
+        print(f'[云游戏外壳模式] 已连接窗口 HWND={ctrl.hwnd}, title={ctrl.get_window_title()!r}')
+    else:
+        hwnd = win32gui.FindWindow('UnrealWindow', '三角洲行动  ')
+
     while True:
         try:
             high_beep()
             time.sleep(1)
-            if background_mode:
+            if not cloud_shell_mode:
+                if background_mode:
+                    win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+                    time.sleep(3)
                 win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-                time.sleep(3)  
-            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-            time.sleep(6)
+                time.sleep(6)
 
             set_screen_resolution()
             global departments_coords
@@ -644,18 +722,23 @@ def main():
             update_wait_list()
             remain_times = dash_page()
             update_wait_list()
-            
+
             time.sleep(3)
-            
-            remain_time = min(remain_times)
+
+            if run_once:
+                print('###### 单轮测试运行完成 (--once) ######')
+                low_beep()
+                return
+
+            remain_time = min(remain_times) if remain_times else 60
             remain_time += 30     # 30 sec buffer
-            
-            if background_mode:
+
+            if not cloud_shell_mode and background_mode:
                 alt_tab()
-                    
+
             print_restart_info(remain_time)
             low_beep()
-            time.sleep(remain_time)
+            sleep_with_keepalive(remain_time)
         except IncorrectPageError as e:
             low_beep()
             print(f'界面异常: {e}')
@@ -735,5 +818,8 @@ def test2():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="DeltaForceSS 自动制造脚本")
+    parser.add_argument("--once", action="store_true", help="仅执行一轮检查/制造后退出（用于测试）")
+    cli_args = parser.parse_args()
+    main(run_once=cli_args.once)
     # list_OCR_test('tech',['握把'])
