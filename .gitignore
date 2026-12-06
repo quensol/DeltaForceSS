@@ -10,3 +10,16 @@ user_config copy.yaml
 .vscode
 /Tesseract-OCR
 /dist
+.venv/
+debug/
+captures/
+cloud-shell/cache/
+cloud-shell/debug/
+MaaFramework/
+release/
+tools/build_cache/
+config/gui_settings.json
+config/stash_alert.json
+config/profit_plan.json
+__pycache__/
+*.py[cod]
